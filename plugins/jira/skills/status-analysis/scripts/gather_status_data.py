@@ -37,7 +37,6 @@ import os
 import re
 import subprocess
 import sys
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, date, timezone
 from pathlib import Path
@@ -103,6 +102,7 @@ except ImportError:
 JIRA_REQUEST_DELAY_SECONDS = 0.3  # 300ms between requests (increased from 200ms)
 JIRA_MAX_CONCURRENT_REQUESTS = 2  # Max 2 parallel requests (reduced from 3)
 JIRA_BATCH_SIZE = 40  # Max tickets per JQL query
+JIRA_DESCENDANT_BATCH_SIZE = 50  # Parent keys per descendant BFS JQL
 JIRA_CHANGELOG_DELAY_SECONDS = 0.5  # Extra delay for changelog API (more rate-limited)
 JIRA_PAGE_RETRY_ATTEMPTS = 3  # Attempts for a single paginated-list page
 JIRA_PAGE_RETRY_DELAY_SECONDS = 5  # Base delay between page retries (scaled by attempt)
@@ -1747,6 +1747,68 @@ class StatusDataGatherer:
                 )
         return changelogs
 
+    async def _fetch_descendants(
+        self, root_keys: List[str]
+    ) -> Dict[str, List[str]]:
+        """Map each root issue to its descendants with a batched BFS.
+
+        Resolving one node at a time (`parent = KEY`) costs a Jira request
+        per node — ~660 for a 37-root, 623-descendant tree. Each BFS level
+        instead resolves a whole frontier with `parent in (...)`, and the
+        returned `parent` field attributes each child to the roots that
+        own its parents. Overlapping roots re-enqueue a node only when it
+        gains a new owner, so ownership propagates without re-walking the
+        whole tree per root.
+        """
+        owners: Dict[str, Set[str]] = {key: {key} for key in root_keys}
+        discovered: Set[str] = set()
+        discovery_order: List[str] = []
+        frontier: List[str] = list(root_keys)
+
+        while frontier:
+            children: List[Dict[str, Any]] = []
+            for start in range(0, len(frontier), JIRA_DESCENDANT_BATCH_SIZE):
+                batch = frontier[start:start + JIRA_DESCENDANT_BATCH_SIZE]
+                children.extend(await self.jira.search_issues(
+                    jql="parent in (" + ", ".join(batch) + ")",
+                    fields="key,parent",
+                    max_results=5000,
+                ))
+
+            next_frontier: List[str] = []
+            queued: Set[str] = set()
+            for child in children:
+                child_key = child.get("key")
+                parent_key = (
+                    (child.get("fields") or {}).get("parent") or {}
+                ).get("key")
+                if not child_key or not parent_key:
+                    continue
+                inherited = owners.get(parent_key)
+                if not inherited:
+                    continue
+                known: Set[str] = owners.get(child_key, set())
+                if inherited <= known:
+                    continue
+                owners[child_key] = known | inherited
+                # A key can already be a root and still be a descendant of
+                # another root; track discovery separately from ownership.
+                if child_key not in discovered:
+                    discovered.add(child_key)
+                    discovery_order.append(child_key)
+                if child_key not in queued:
+                    queued.add(child_key)
+                    next_frontier.append(child_key)
+            frontier = next_frontier
+
+        return {
+            root_key: [
+                key for key in discovery_order
+                if root_key in owners[key] and key != root_key
+            ]
+            for root_key in root_keys
+        }
+
     async def gather(self) -> Dict[str, Any]:
         """Main gathering method."""
         start_time = datetime.now()
@@ -1789,31 +1851,13 @@ class StatusDataGatherer:
         # expand truncated ones before anything reads them.
         await self._expand_truncated_comments(root_issues)
 
-        # Step 2: Get descendants for all root issues (iterative BFS to handle multi-level hierarchy)
+        # Step 2: Get descendants for all root issues (batched BFS to handle
+        # multi-level hierarchy without one request per node).
         logger.info("Step 2/8: Fetching descendants")
-        all_descendant_keys: Dict[str, List[str]] = {}
-
-        for issue in root_issues:
-            issue_key = issue["key"]
-            logger.debug(f"  Fetching descendants of {issue_key}")
-            descendant_keys: List[str] = []
-            queue = deque([issue_key])
-            visited = {issue_key}
-            while queue:
-                current_key = queue.popleft()
-                child_jql = f"parent = {current_key}"
-                children = await self.jira.search_issues(
-                    jql=child_jql,
-                    fields="key",
-                    max_results=1000,
-                )
-                for child in children:
-                    child_key = child["key"]
-                    if child_key not in visited:
-                        visited.add(child_key)
-                        descendant_keys.append(child_key)
-                        queue.append(child_key)
-            all_descendant_keys[issue_key] = descendant_keys
+        all_descendant_keys = await self._fetch_descendants(
+            [issue["key"] for issue in root_issues]
+        )
+        for issue_key, descendant_keys in all_descendant_keys.items():
             logger.debug(f"    {issue_key} has {len(descendant_keys)} descendants")
 
         total_descendants = sum(len(v) for v in all_descendant_keys.values())

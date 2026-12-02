@@ -68,6 +68,55 @@ class EnvOverrideTests(unittest.TestCase):
                     )
 
 
+class DescendantBfsTests(unittest.IsolatedAsyncioTestCase):
+    """The batched BFS must resolve the same tree with far fewer calls."""
+
+    class FakeJira:
+        def __init__(self, tree):
+            self.tree = tree
+            self.calls = []
+
+        async def search_issues(self, jql, fields, max_results=1000):
+            self.calls.append(jql)
+            parents = jql[len("parent in ("):-1].split(", ")
+            children = []
+            for parent in parents:
+                for child in self.tree.get(parent, []):
+                    children.append({
+                        "key": child,
+                        "fields": {"parent": {"key": parent}},
+                    })
+            return children
+
+    async def test_attributes_overlapping_subtrees(self) -> None:
+        gatherer = make_gatherer()
+        fake = self.FakeJira({
+            "R1": ["A", "B"],
+            "R2": ["C"],
+            "A": ["D"],
+            "B": ["E"],
+            "C": ["D"],
+        })
+        gatherer.jira.search_issues = fake.search_issues
+
+        result = await gatherer._fetch_descendants(["R1", "R2"])
+
+        self.assertEqual(result["R1"], ["A", "B", "D", "E"])
+        self.assertEqual(result["R2"], ["C", "D"])
+        # Three BFS levels -> three requests instead of one per node.
+        self.assertEqual(len(fake.calls), 3)
+
+    async def test_root_that_is_also_a_descendant(self) -> None:
+        gatherer = make_gatherer()
+        fake = self.FakeJira({"R1": ["R2"], "R2": ["A"]})
+        gatherer.jira.search_issues = fake.search_issues
+
+        result = await gatherer._fetch_descendants(["R1", "R2"])
+
+        self.assertEqual(result["R1"], ["R2", "A"])
+        self.assertEqual(result["R2"], ["A"])
+
+
 class ParseIsoDatetimeTests(unittest.TestCase):
     def test_parses_offset_bearing_formats(self) -> None:
         expected = datetime(2026, 2, 1, 9, 0, tzinfo=timezone.utc)
