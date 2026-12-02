@@ -978,6 +978,51 @@ class PrBatchFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing, ["https://github.com/o/r/pull/1"])
 
 
+class PrBatchConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    """Batches run concurrently but each still owns its own results."""
+
+    def make_client(self, fail_marker=None):
+        client = g.GitHubClient("token")
+
+        async def fake_post(session, query, context=""):
+            if fail_marker and fail_marker in query:
+                return None
+            count = query.count(": repository(")
+            return {"data": {
+                f"pr{i}": {"pullRequest": {"number": i}}
+                for i in range(count)
+            }}
+
+        client._post_graphql = fake_post
+        return client
+
+    @staticmethod
+    def refs(count):
+        return [
+            g.PRRef.from_url(f"https://github.com/o/r/pull/{n}")
+            for n in range(1, count + 1)
+        ]
+
+    async def test_all_batches_merge(self) -> None:
+        client = self.make_client()
+        with mock.patch.object(g, "GITHUB_GRAPHQL_BATCH_SIZE", 5):
+            results, missing = await client.get_prs_batch(None, self.refs(12))
+
+        self.assertEqual(len(results), 12)
+        self.assertEqual(missing, [])
+
+    async def test_failed_batch_marks_only_its_refs_missing(self) -> None:
+        client = self.make_client(fail_marker="number: 7)")
+        with mock.patch.object(g, "GITHUB_GRAPHQL_BATCH_SIZE", 5):
+            results, missing = await client.get_prs_batch(None, self.refs(12))
+
+        self.assertEqual(len(results), 7)
+        self.assertEqual(
+            set(missing),
+            {f"https://github.com/o/r/pull/{n}" for n in range(6, 11)},
+        )
+
+
 class PrMissingReportingTests(unittest.TestCase):
     """PRs whose batch failed must be recorded, not silently dropped."""
 

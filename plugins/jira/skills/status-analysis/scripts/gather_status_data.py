@@ -1297,11 +1297,7 @@ class GitHubClient:
         total_batches = (len(pr_refs) + GITHUB_GRAPHQL_BATCH_SIZE - 1) // GITHUB_GRAPHQL_BATCH_SIZE
         logger.info(f"Fetching {len(pr_refs)} PRs in {total_batches} GraphQL batch(es)")
 
-        # Process in batches
-        for batch_start in range(0, len(pr_refs), GITHUB_GRAPHQL_BATCH_SIZE):
-            batch = pr_refs[batch_start : batch_start + GITHUB_GRAPHQL_BATCH_SIZE]
-            batch_num = batch_start // GITHUB_GRAPHQL_BATCH_SIZE + 1
-
+        async def fetch_batch(batch: List[PRRef], batch_num: int) -> None:
             logger.info(f"  GitHub batch {batch_num}/{total_batches}: {len(batch)} PRs")
             logger.debug(f"  PR URLs: {[r.url for r in batch[:3]]}{'...' if len(batch) > 3 else ''}")
 
@@ -1322,14 +1318,14 @@ class GitHubClient:
                     f"skipping {len(batch)} PRs"
                 )
                 missing_urls.extend(ref.url for ref in batch)
-                continue
+                return
 
             if "errors" in data:
                 logger.warning(f"GraphQL errors: {data['errors'][:2]}")
 
             if "data" not in data:
                 logger.warning("No 'data' in GraphQL response")
-                continue
+                return
 
             batch_success = 0
             for i, ref in enumerate(batch):
@@ -1355,6 +1351,16 @@ class GitHubClient:
                             session, ref, pr_data, not_older_than
                         )
 
+        # Run batches concurrently: _post_graphql bounds actual requests
+        # with GITHUB_MAX_CONCURRENT_REQUESTS, and keeping batches at
+        # GITHUB_GRAPHQL_BATCH_SIZE keeps each query inside the gateway
+        # timeout.
+        batches = [
+            (batch_start // GITHUB_GRAPHQL_BATCH_SIZE + 1,
+             pr_refs[batch_start:batch_start + GITHUB_GRAPHQL_BATCH_SIZE])
+            for batch_start in range(0, len(pr_refs), GITHUB_GRAPHQL_BATCH_SIZE)
+        ]
+        await asyncio.gather(*(fetch_batch(batch, num) for num, batch in batches))
 
         if missing_urls:
             logger.warning(
